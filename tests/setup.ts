@@ -1,0 +1,10 @@
+process.env.WB_TOKEN ??= "test-token-for-unit-tests";
+process.env.WB_CONTENT_API ??= "https://content-api.test";
+process.env.WB_MARKETPLACE_API ??= "https://marketplace-api.test";
+process.env.WB_COMMON_API ??= "https://common-api.test";
+process.env.STOCKS_CSV_PATH ??= "data/stocks.csv";
+process.env.REQUEST_INTERVAL_MS ??= "0";
+process.env.MAX_RETRIES ??= "2";
+process.env.BATCH_SIZE ??= "100";
+process.env.CONCURRENCY ??= "5";
+process.env.STALE_FILE_HOURS ??= "1";
