@@ -30,6 +30,15 @@ function envBool(name: string, fallback = false): boolean {
   return raw === "1" || raw === "true" || raw === "yes";
 }
 
+function envList(name: string, fallback: string[]): string[] {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 export const config = {
   token: envString("WB_TOKEN"),
   contentApi: envString("WB_CONTENT_API", "https://content-api.essentq.ru").replace(/\/$/, ""),
@@ -39,6 +48,15 @@ export const config = {
   ),
   commonApi: envString("WB_COMMON_API", "https://common-api.essentq.ru").replace(/\/$/, ""),
   stocksCsvPath: path.resolve(ROOT_DIR, envString("STOCKS_CSV_PATH", "data/stocks.csv")),
+  markingCodesPath: path.resolve(
+    ROOT_DIR,
+    envString("MARKING_CODES_PATH", "data/коды_маркировки.txt"),
+  ),
+  markingStatePath: path.resolve(
+    ROOT_DIR,
+    envString("MARKING_STATE_PATH", "data/marking-state.json"),
+  ),
+  markedArticles: envList("MARKED_ARTICLES", ["TS-0195", "TS-0250"]),
   syncIntervalMs: envInt("SYNC_INTERVAL_MS", 60_000),
   concurrency: envInt("CONCURRENCY", 20),
   batchSize: Math.min(1000, Math.max(1, envInt("BATCH_SIZE", 1000))),

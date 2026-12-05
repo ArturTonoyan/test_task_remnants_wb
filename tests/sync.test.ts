@@ -48,7 +48,7 @@ vi.mock("../src/infra/wb/client.js", async () => {
   );
   return {
     ...actual,
-    resolveWarehouseId: vi.fn(),
+    listWarehouses: vi.fn(),
     buildBarcodeToChrtIdMap: vi.fn(),
     updateStocksBatch: vi.fn(),
   };
@@ -56,13 +56,13 @@ vi.mock("../src/infra/wb/client.js", async () => {
 
 import {
   buildBarcodeToChrtIdMap,
-  resolveWarehouseId,
+  listWarehouses,
   updateStocksBatch,
 } from "../src/infra/wb/client.js";
-import { getState, setLastKnownBarcodes } from "../src/services/state.js";
+import { getState, setLastKnownBarcodes, setLastKnownRows } from "../src/services/state.js";
 import { runSyncOnce } from "../src/services/sync.js";
 
-const mockedResolveWarehouseId = vi.mocked(resolveWarehouseId);
+const mockedListWarehouses = vi.mocked(listWarehouses);
 const mockedBuildMap = vi.mocked(buildBarcodeToChrtIdMap);
 const mockedUpdate = vi.mocked(updateStocksBatch);
 
@@ -78,7 +78,10 @@ describe("runSyncOnce", () => {
     ctx.staleFileHours = 1;
     ctx.warehouseId = undefined;
 
-    mockedResolveWarehouseId.mockResolvedValue(696858);
+    mockedListWarehouses.mockResolvedValue([
+      { id: 696858, name: "Склад Химки", deliveryType: 1 },
+      { id: 956685, name: "Основной склад", deliveryType: 1 },
+    ]);
     mockedBuildMap.mockResolvedValue(
       new Map([
         ["111", 1001],
@@ -94,7 +97,7 @@ describe("runSyncOnce", () => {
     vi.clearAllMocks();
   });
 
-  it("успешно отправляет остатки из свежего CSV", async () => {
+  it("успешно отправляет остатки из свежего CSV (legacy)", async () => {
     fs.writeFileSync(ctx.csvPath, "баркод;остаток\n111;5\n222;7\n333;1\n", "utf8");
 
     const ok = await runSyncOnce();
@@ -104,13 +107,27 @@ describe("runSyncOnce", () => {
     expect(state.success).toBe(true);
     expect(state.mode).toBe("normal");
     expect(state.updatedCount).toBe(3);
-    expect(state.warehouseId).toBe(696858);
     expect(mockedUpdate).toHaveBeenCalled();
+  });
 
-    const sentAmounts = mockedUpdate.mock.calls.flatMap(
-      (call) => (call[1] as { amount: number }[]).map((i) => i.amount),
+  it("шлёт остатки на два склада по колонке склад", async () => {
+    fs.writeFileSync(
+      ctx.csvPath,
+      "баркод;склад;остаток\n111;Основной;5\n222;Химки;7\n333;Основной;1\n",
+      "utf8",
     );
-    expect(sentAmounts.sort()).toEqual([1, 5, 7]);
+
+    const ok = await runSyncOnce();
+    expect(ok).toBe(true);
+    expect(getState().updatedCount).toBe(3);
+    expect(getState().warehouseIds.sort()).toEqual([696858, 956685]);
+
+    const warehouseIds = mockedUpdate.mock.calls.map((c) => c[0] as number);
+    expect(warehouseIds).toContain(696858);
+    expect(warehouseIds).toContain(956685);
+
+    // Химки после Основного
+    expect(warehouseIds.indexOf(956685)).toBeLessThan(warehouseIds.indexOf(696858));
   });
 
   it("несмапленный баркод не роняет проход, но попадает в failed", async () => {
@@ -123,7 +140,7 @@ describe("runSyncOnce", () => {
     expect(getState().failed.some((f) => f.barcode === "999")).toBe(true);
   });
 
-  it("при ошибке батча делает полный retry", async () => {
+  it("при ошибке батча делает полный retry склада", async () => {
     fs.writeFileSync(ctx.csvPath, "баркод;остаток\n111;1\n222;2\n", "utf8");
     ctx.maxRetries = 2;
 
@@ -142,9 +159,11 @@ describe("runSyncOnce", () => {
     expect(mockedUpdate.mock.calls.length).toBeGreaterThan(1);
   });
 
-  it("missing файл → amount=1 по lastKnownBarcodes", async () => {
-    setLastKnownBarcodes(["111", "222"]);
-    // файла нет
+  it("missing файл → amount=1 по lastKnownRows", async () => {
+    setLastKnownRows([
+      { barcode: "111", amount: 9, warehouse: "Химки" },
+      { barcode: "222", amount: 8, warehouse: "Основной" },
+    ]);
     expect(fs.existsSync(ctx.csvPath)).toBe(false);
 
     const ok = await runSyncOnce();

@@ -636,6 +636,7 @@ export function renderStatusPage(): string {
             <section class="step" id="step1"></section>
             <section class="step" id="step2"></section>
             <section class="step" id="step3"></section>
+            <section class="step" id="step4"></section>
           </div>
         </div>
 
@@ -702,6 +703,7 @@ export function renderStatusPage(): string {
                 <thead>
                   <tr>
                     <th data-sort="barcode">Баркод</th>
+                    <th data-sort="warehouse">Склад</th>
                     <th data-sort="amount">Остаток</th>
                     <th data-sort="status">Статус</th>
                     <th>Детали</th>
@@ -857,22 +859,46 @@ export function renderStatusPage(): string {
         </div>\` : "",
       });
 
-      const failed = (d.failed || []).filter((f) => /Пакет|лимит|HTTP|batch/i.test(f.reason || ""));
+      const failed = (d.failed || []).filter((f) => /Пакет|лимит|HTTP|batch|склад/i.test(f.reason || ""));
+      const whIds = (d.warehouseIds && d.warehouseIds.length) ? d.warehouseIds.join(", ") : (send.warehouseId ?? "—");
+      const whNote = (d.warehouseResults || []).map((r) =>
+        \`\${esc(r.warehouse)} #\${esc(r.warehouseId)}: \${r.ok ? "OK " + n(r.updated) : "FAIL"}\`
+      ).join(" · ");
       el("step3").innerHTML = stepCard({
         num: 3,
         title: "Отправка в Wildberries",
-        desc: "Батчи параллельно; при ошибке WB — весь файл заново",
+        desc: "Батчи по складам; при ошибке WB — весь набор склада заново",
         status: send.status || "pending",
         body: cells([
           { label: "Ушло в WB", value: n(send.updated), cls: send.status === "ok" ? "ok" : "" },
-          { label: "Склад", value: send.warehouseId ?? "—" },
+          { label: "Склады", value: whIds },
           { label: "Retry", value: n(send.retries), cls: n(send.retries) ? "warn" : "" },
           { label: "Итог", value: send.status === "ok" ? "OK" : send.status === "error" ? "FAIL" : "—", cls: send.status === "ok" ? "ok" : send.status === "error" ? "bad" : "" },
         ]),
         note: send.at
-          ? \`Отправка: <span class="mono">\${esc(send.at.slice(11, 19))}</span>\${send.error ? " · " + esc(String(send.error).slice(0, 140)) : ""}\`
+          ? \`Отправка: <span class="mono">\${esc(send.at.slice(11, 19))}</span>\${whNote ? " · " + whNote : ""}\${send.error ? " · " + esc(String(send.error).slice(0, 140)) : ""}\`
           : "Ещё не отправляли",
         samples: failed.length ? \`<div class="samples">\${failed.slice(0, 8).map((f) => \`<div class="row"><span>WB</span><span class="mono">\${esc((f.reason || "").slice(0, 110))}</span></div>\`).join("")}</div>\` : "",
+      });
+
+      const mark = d.marking || {};
+      const markStatus = mark.success === true ? "ok" : mark.success === false ? "error" : mark.startedAt ? "running" : "pending";
+      const markResults = mark.results || [];
+      el("step4").innerHTML = stepCard({
+        num: 4,
+        title: "Маркировка (Честный знак)",
+        desc: "TS-0195 / TS-0250 → поставка + sgtin",
+        status: markStatus,
+        body: cells([
+          { label: "New orders", value: n(mark.ordersSeen) },
+          { label: "Целевых", value: n(mark.ordersTarget), cls: n(mark.ordersTarget) ? "ok" : "" },
+          { label: "Закреплено", value: n(mark.attached), cls: n(mark.attached) ? "ok" : "" },
+          { label: "Кодов осталось", value: n(mark.codesLeft), cls: n(mark.codesLeft) ? "" : "warn" },
+        ]),
+        note: mark.message
+          ? \`\${esc(mark.message)}\${(mark.supplies || []).length ? " · поставки: " + esc((mark.supplies || []).join(", ")) : ""}\`
+          : "Ещё не запускали",
+        samples: markResults.length ? \`<div class="samples">\${markResults.slice(0, 12).map((r) => \`<div class="row"><span>#\${esc(r.orderId)} · \${esc(r.article)}</span><span class="mono">\${esc(r.sgtinAttached ? "sgtin OK" : (r.error || "—"))}</span></div>\`).join("")}</div>\` : "",
       });
 
       restoreScroll("step1", ".samples", s1);
@@ -887,11 +913,15 @@ export function renderStatusPage(): string {
       let rows = [...ui.stockItems];
       const q = ui.q.trim().toLowerCase();
       if (ui.statusFilter !== "all") rows = rows.filter((r) => r.status === ui.statusFilter);
-      if (q) rows = rows.filter((r) => String(r.barcode).includes(q) || String(r.reason || "").toLowerCase().includes(q));
+      if (q) rows = rows.filter((r) =>
+        String(r.barcode).includes(q) ||
+        String(r.warehouse || "").toLowerCase().includes(q) ||
+        String(r.reason || "").toLowerCase().includes(q)
+      );
       rows.sort((a, b) => {
         const av = a[ui.sortBy], bv = b[ui.sortBy];
         if (typeof av === "number" && typeof bv === "number") return (av - bv) * ui.sortDir;
-        return String(av).localeCompare(String(bv), "ru") * ui.sortDir;
+        return String(av ?? "").localeCompare(String(bv ?? ""), "ru") * ui.sortDir;
       });
       el("stocksMeta").textContent = \`Показано \${rows.length} из \${ui.stockItems.length}\`;
       el("stocksCount").textContent = String(ui.stockItems.length);
@@ -899,11 +929,12 @@ export function renderStatusPage(): string {
         ? rows.map((r) => \`
             <tr>
               <td class="mono">\${esc(r.barcode)}</td>
+              <td>\${esc(r.warehouse || "—")}</td>
               <td>\${esc(r.amount)}</td>
               <td><span class="st \${esc(r.status)}"><span class="dot-st"></span>\${esc(stockStatusRu[r.status] || r.status)}</span></td>
               <td>\${esc(r.reason || (r.chrtId ? "chrtId " + r.chrtId : "—"))}</td>
             </tr>\`).join("")
-        : \`<tr><td colspan="4" class="note">Нет строк по фильтру</td></tr>\`;
+        : \`<tr><td colspan="5" class="note">Нет строк по фильтру</td></tr>\`;
       wrap.scrollTop = keep;
       ui.tableScroll = keep;
     }

@@ -1,5 +1,6 @@
 import { config } from "../../config/index.js";
 import type { StockUpdateItem, Warehouse } from "../../domain/types.js";
+import { resolveWarehouseIdByName } from "../../domain/warehouse.js";
 import { logHttp } from "../logger.js";
 
 type StockIdMode = "chrtId" | "sku";
@@ -14,7 +15,7 @@ function sleep(ms: number): Promise<void> {
  * Глобальная очередь запросов: следующий стартует только после
  * завершения предыдущего + REQUEST_INTERVAL_MS (защита от 429).
  */
-async function request<T = unknown>(
+export async function wbRequest<T = unknown>(
   method: string,
   url: string,
   body?: unknown,
@@ -91,14 +92,34 @@ async function request<T = unknown>(
 
 export async function listWarehouses(): Promise<Warehouse[]> {
   const url = `${config.marketplaceApi}/api/v3/warehouses`;
-  const { status, data } = await request<Warehouse[]>("GET", url);
-  if (status < 200 || status >= 300) {
-    throw new Error(`Не удалось получить склады WB: HTTP ${status} ${JSON.stringify(data)}`);
+  let lastStatus = 0;
+  let lastData: unknown = null;
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const { status, data, headers } = await wbRequest<Warehouse[]>("GET", url);
+    lastStatus = status;
+    lastData = data;
+    if (status >= 200 && status < 300) {
+      if (!Array.isArray(data)) {
+        throw new Error(`Неожиданный ответ списка складов WB: ${JSON.stringify(data)}`);
+      }
+      return data;
+    }
+    if (status === 429 || status === 502 || status === 503 || status === 504) {
+      const retryAfterRaw = headers["retry-after"];
+      const retryAfterSec = retryAfterRaw ? Number(retryAfterRaw) : NaN;
+      const waitMs = Number.isFinite(retryAfterSec)
+        ? Math.max(2000, retryAfterSec * 1000)
+        : 4_000 * (attempt + 1);
+      await sleep(waitMs);
+      continue;
+    }
+    break;
   }
-  if (!Array.isArray(data)) {
-    throw new Error(`Неожиданный ответ списка складов WB: ${JSON.stringify(data)}`);
-  }
-  return data;
+
+  throw new Error(
+    `Не удалось получить склады WB: HTTP ${lastStatus} ${JSON.stringify(lastData)}`,
+  );
 }
 
 export async function resolveWarehouseId(preferred?: number): Promise<number> {
@@ -115,6 +136,34 @@ export async function resolveWarehouseId(preferred?: number): Promise<number> {
   const anyActive = warehouses.find((w) => !w.isDeleting && !w.isProcessing);
   const chosen = fbs ?? anyActive ?? warehouses[0];
   return chosen.id;
+}
+
+/** Карта имя CSV → warehouseId WB. */
+export async function buildWarehouseNameToIdMap(
+  preferredLegacyId?: number,
+): Promise<Map<string, number>> {
+  const warehouses = await listWarehouses();
+  if (warehouses.length === 0) {
+    throw new Error("У продавца нет складов в WB");
+  }
+  const map = new Map<string, number>();
+  for (const w of warehouses) {
+    map.set(w.name, w.id);
+  }
+  // legacy пустое имя → preferred / первый FBS
+  const legacyId = resolveWarehouseIdByName("", warehouses, preferredLegacyId);
+  if (legacyId !== undefined) {
+    map.set("", legacyId);
+  }
+  return map;
+}
+
+export function resolveCsvWarehouseId(
+  csvName: string,
+  warehouses: Warehouse[],
+  preferredLegacyId?: number,
+): number | undefined {
+  return resolveWarehouseIdByName(csvName, warehouses, preferredLegacyId);
 }
 
 interface CardsCursor {
@@ -157,7 +206,7 @@ export async function buildBarcodeToChrtIdMap(): Promise<Map<string, number>> {
       },
     };
 
-    const { status, data } = await request<CardsListResponse>("POST", url, body);
+    const { status, data } = await wbRequest<CardsListResponse>("POST", url, body);
     if (status < 200 || status >= 300) {
       throw new Error(`Не удалось загрузить карточки товаров: HTTP ${status} ${JSON.stringify(data)}`);
     }
@@ -222,7 +271,7 @@ export async function updateStocksBatch(
   let lastMode: StockIdMode = mode;
 
   for (let attempt = 0; attempt < 5; attempt++) {
-    const { status, data, headers } = await request("PUT", url, body);
+    const { status, data, headers } = await wbRequest("PUT", url, body);
     lastStatus = status;
     lastData = data;
     lastMode = mode;

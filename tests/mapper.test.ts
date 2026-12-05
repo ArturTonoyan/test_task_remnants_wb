@@ -14,23 +14,25 @@ describe("mapper", () => {
   it("маппит известные баркоды и собирает unmapped", () => {
     const result = mapRowsToStockItems(
       [
-        { barcode: "111", amount: 5 },
-        { barcode: "999", amount: 1 },
-        { barcode: "222", amount: 0 },
+        { barcode: "111", amount: 5, warehouse: "Химки" },
+        { barcode: "999", amount: 1, warehouse: "Химки" },
+        { barcode: "222", amount: 0, warehouse: "Основной" },
       ],
       map,
     );
 
     expect(result.items).toEqual([
-      { chrtId: 1001, sku: "111", amount: 5 },
-      { chrtId: 1002, sku: "222", amount: 0 },
+      { chrtId: 1001, sku: "111", amount: 5, warehouse: "Химки" },
+      { chrtId: 1002, sku: "222", amount: 0, warehouse: "Основной" },
     ]);
     expect(result.unmappedBarcodes).toEqual(["999"]);
   });
 
   it("stocksAllOne ставит amount=1", () => {
-    const result = stocksAllOne(["111", "999"], map);
-    expect(result.items).toEqual([{ chrtId: 1001, sku: "111", amount: 1 }]);
+    const result = stocksAllOne(["111", "999"], map, "Химки");
+    expect(result.items).toEqual([
+      { chrtId: 1001, sku: "111", amount: 1, warehouse: "Химки" },
+    ]);
     expect(result.unmappedBarcodes).toEqual(["999"]);
   });
 

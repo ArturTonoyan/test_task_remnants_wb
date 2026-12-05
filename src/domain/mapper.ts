@@ -17,6 +17,7 @@ export function mapRowsToStockItems(
       chrtId,
       sku: row.barcode,
       amount: row.amount,
+      warehouse: row.warehouse,
     });
   }
 
@@ -26,8 +27,9 @@ export function mapRowsToStockItems(
 export function stocksAllOne(
   barcodes: string[],
   barcodeToChrtId: Map<string, number>,
+  warehouse = "",
 ): MapResult {
-  const rows = barcodes.map((barcode) => ({ barcode, amount: 1 }));
+  const rows = barcodes.map((barcode) => ({ barcode, amount: 1, warehouse }));
   return mapRowsToStockItems(rows, barcodeToChrtId);
 }
 

@@ -3,7 +3,6 @@ import pLimit from "p-limit";
 import { config } from "../config/index.js";
 import {
   mapRowsToStockItems,
-  stocksAllOne,
   stocksAllOneFromMap,
 } from "../domain/mapper.js";
 import {
@@ -15,22 +14,26 @@ import type {
   FileMode,
   InvalidRow,
   StockListItem,
+  StockRow,
   StockUpdateItem,
+  Warehouse,
+  WarehouseSendResult,
 } from "../domain/types.js";
+import { resolveWarehouseIdByName } from "../domain/warehouse.js";
 import { readStocksCsv } from "../infra/csv/parser.js";
 import { currentLogPath, error as logError, info } from "../infra/logger.js";
 import {
   buildBarcodeToChrtIdMap,
   chunk,
-  resolveWarehouseId,
+  listWarehouses,
   updateStocksBatch,
 } from "../infra/wb/client.js";
 import {
   beginRun,
   finishRun,
-  getLastKnownBarcodes,
+  getLastKnownRows,
   patchRun,
-  setLastKnownBarcodes,
+  setLastKnownRows,
 } from "./state.js";
 
 function sleep(ms: number): Promise<void> {
@@ -91,6 +94,108 @@ async function sendAllBatches(
   return { ok: results.every(Boolean) && failed.length === 0, failed, rateLimited };
 }
 
+async function sendWarehouseWithRetry(
+  warehouseLabel: string,
+  warehouseId: number,
+  items: StockUpdateItem[],
+): Promise<WarehouseSendResult> {
+  let retries = 0;
+  let lastFailed: FailedItem[] = [];
+
+  while (retries <= config.maxRetries) {
+    if (retries > 0) {
+      const backoff = Math.min(2000 * 2 ** (retries - 1), 60_000);
+      info(`Full-file retry #${retries} for warehouse ${warehouseLabel}`, {
+        warehouseId,
+        backoff,
+      });
+      await sleep(backoff);
+    }
+
+    info("Sending stocks", {
+      warehouse: warehouseLabel,
+      warehouseId,
+      items: items.length,
+      batches: Math.ceil(items.length / config.batchSize),
+      concurrency: config.concurrency,
+      batchSize: config.batchSize,
+    });
+
+    const result = await sendAllBatches(warehouseId, items);
+    if (result.ok) {
+      return {
+        warehouse: warehouseLabel,
+        warehouseId,
+        updated: items.length,
+        retries,
+        ok: true,
+        error: null,
+      };
+    }
+
+    lastFailed = result.failed;
+    retries += 1;
+    if (result.rateLimited) {
+      info("Rate limited by WB, extended backoff before next full retry");
+      await sleep(30_000);
+    }
+    if (retries > config.maxRetries) break;
+  }
+
+  return {
+    warehouse: warehouseLabel,
+    warehouseId,
+    updated: 0,
+    retries,
+    ok: false,
+    error: lastFailed[0]?.reason ?? "ошибка отправки в WB",
+  };
+}
+
+function groupItemsByWarehouse(
+  items: StockUpdateItem[],
+): Map<number, { label: string; items: StockUpdateItem[] }> {
+  const groups = new Map<number, { label: string; items: StockUpdateItem[] }>();
+  for (const item of items) {
+    const id = item.warehouseId;
+    if (id === undefined) continue;
+    const label = item.warehouse || String(id);
+    const existing = groups.get(id);
+    if (existing) {
+      existing.items.push(item);
+    } else {
+      groups.set(id, { label, items: [item] });
+    }
+  }
+  return groups;
+}
+
+function assignWarehouseIds(
+  rows: StockRow[],
+  warehouses: Warehouse[],
+): {
+  resolved: Array<StockRow & { warehouseId: number }>;
+  unknownWarehouses: string[];
+} {
+  const resolved: Array<StockRow & { warehouseId: number }> = [];
+  const unknownWarehouses: string[] = [];
+  const seenUnknown = new Set<string>();
+
+  for (const row of rows) {
+    const id = resolveWarehouseIdByName(row.warehouse, warehouses, config.warehouseId);
+    if (id === undefined) {
+      if (!seenUnknown.has(row.warehouse)) {
+        seenUnknown.add(row.warehouse);
+        unknownWarehouses.push(row.warehouse || "(пусто)");
+      }
+      continue;
+    }
+    resolved.push({ ...row, warehouseId: id });
+  }
+
+  return { resolved, unknownWarehouses };
+}
+
 export async function runSyncOnce(): Promise<boolean> {
   beginRun();
   const started = Date.now();
@@ -99,11 +204,14 @@ export async function runSyncOnce(): Promise<boolean> {
   let unmappedBarcodes: string[] = [];
   let mode: FileMode = "normal";
   let warehouseId: number | null = null;
+  let warehouseIds: number[] = [];
+  let warehouseResults: WarehouseSendResult[] = [];
   let updatedCount = 0;
   let csvRows = 0;
   let toSend = 0;
   let stockSum = 0;
   let rawLines = 0;
+  let stockItems: StockListItem[] = [];
 
   try {
     info("Sync started", { csv: config.stocksCsvPath });
@@ -144,7 +252,7 @@ export async function runSyncOnce(): Promise<boolean> {
       patchRun({
         mode,
         csvStep: {
-          status: mode === "stale" ? "ok" : "ok",
+          status: "ok",
           at: nowIso(),
           path: config.stocksCsvPath,
           mode,
@@ -178,47 +286,88 @@ export async function runSyncOnce(): Promise<boolean> {
       },
     });
 
-    warehouseId = await resolveWarehouseId(config.warehouseId);
-    info("Using warehouse", { warehouseId });
+    const warehouses = await listWarehouses();
+    info("Warehouses loaded", {
+      count: warehouses.length,
+      names: warehouses.map((w) => `${w.name}#${w.id}`),
+    });
 
     const barcodeToChrtId = await buildBarcodeToChrtIdMap();
     info("Barcode map loaded", { size: barcodeToChrtId.size });
 
     let items: StockUpdateItem[] = [];
-    let stockItems: StockListItem[] = [];
-    const roundedByBarcode = new Map<string, string>();
+    const roundedByKey = new Map<string, string>();
+    const unknownWarehouses: string[] = [];
 
     if (mode === "normal") {
       const parsed = readStocksCsv(config.stocksCsvPath);
       invalidRows = parsed.invalidRows;
       csvRows = parsed.rows.length;
       for (const r of parsed.roundedRows) {
-        roundedByBarcode.set(r.barcode, r.original);
+        roundedByKey.set(`${r.barcode}\0${r.warehouse}`, r.original);
       }
-      setLastKnownBarcodes(parsed.rows.map((r) => r.barcode));
-      const mapped = mapRowsToStockItems(parsed.rows, barcodeToChrtId);
-      items = mapped.items;
+      setLastKnownRows(parsed.rows);
+
+      const assigned = assignWarehouseIds(parsed.rows, warehouses);
+      unknownWarehouses.push(...assigned.unknownWarehouses);
+
+      const mapped = mapRowsToStockItems(assigned.resolved, barcodeToChrtId);
       unmappedBarcodes = mapped.unmappedBarcodes;
 
+      const resolvedByBarcodeWh = new Map<string, (typeof assigned.resolved)[number]>(
+        assigned.resolved.map((r) => [`${r.barcode}\0${r.warehouse}`, r]),
+      );
+
+      items = mapped.items.map((item) => {
+        const key = `${item.sku}\0${item.warehouse ?? ""}`;
+        const row = resolvedByBarcodeWh.get(key);
+        return {
+          ...item,
+          warehouseId: row?.warehouseId,
+          warehouse: row?.warehouse ?? item.warehouse,
+        };
+      });
+
       const unmappedSet = new Set(unmappedBarcodes);
-      const itemBySku = new Map(items.map((i) => [i.sku!, i]));
+      const unknownSet = new Set(
+        parsed.rows
+          .filter((r) => !resolvedByBarcodeWh.has(`${r.barcode}\0${r.warehouse}`))
+          .map((r) => `${r.barcode}\0${r.warehouse}`),
+      );
 
       for (const row of parsed.rows) {
+        const key = `${row.barcode}\0${row.warehouse}`;
+        if (unknownSet.has(key)) {
+          stockItems.push({
+            barcode: row.barcode,
+            amount: row.amount,
+            warehouse: row.warehouse,
+            status: "failed",
+            reason: `неизвестный склад «${row.warehouse}»`,
+          });
+          continue;
+        }
         if (unmappedSet.has(row.barcode)) {
           stockItems.push({
             barcode: row.barcode,
             amount: row.amount,
+            warehouse: row.warehouse,
+            warehouseId: resolvedByBarcodeWh.get(key)?.warehouseId,
             status: "unmapped",
             reason: "нет chrtId в карточках WB",
           });
           continue;
         }
-        const item = itemBySku.get(row.barcode);
-        const original = roundedByBarcode.get(row.barcode);
+        const resolved = resolvedByBarcodeWh.get(key);
+        const original = roundedByKey.get(key);
         stockItems.push({
           barcode: row.barcode,
           amount: row.amount,
-          chrtId: item?.chrtId,
+          warehouse: row.warehouse,
+          warehouseId: resolved?.warehouseId,
+          chrtId: items.find(
+            (i) => i.sku === row.barcode && i.warehouse === row.warehouse,
+          )?.chrtId,
           status: original ? "rounded" : "ready",
           reason: original
             ? `дробный остаток «${original}» округлён до ${row.amount} (WB принимает только целые)`
@@ -248,15 +397,35 @@ export async function runSyncOnce(): Promise<boolean> {
         },
       });
     } else {
-      const known = getLastKnownBarcodes();
+      const known = getLastKnownRows();
       csvRows = known.length;
       if (known.length > 0) {
-        const mapped = stocksAllOne(known, barcodeToChrtId);
-        items = mapped.items;
+        const withOne = known.map((r) => ({ ...r, amount: 1 }));
+        const assigned = assignWarehouseIds(withOne, warehouses);
+        unknownWarehouses.push(...assigned.unknownWarehouses);
+        const mapped = mapRowsToStockItems(assigned.resolved, barcodeToChrtId);
+        items = mapped.items.map((item) => {
+          const row = assigned.resolved.find(
+            (r) => r.barcode === item.sku && r.warehouse === (item.warehouse ?? ""),
+          );
+          return {
+            ...item,
+            warehouseId: row?.warehouseId,
+            warehouse: row?.warehouse ?? item.warehouse,
+          };
+        });
         unmappedBarcodes = mapped.unmappedBarcodes;
       } else if (barcodeToChrtId.size > 0) {
         const mapped = stocksAllOneFromMap(barcodeToChrtId);
-        items = mapped.items;
+        const legacyId = resolveWarehouseIdByName("", warehouses, config.warehouseId);
+        if (legacyId === undefined) {
+          throw new Error("Не удалось определить склад для fallback amount=1");
+        }
+        items = mapped.items.map((i) => ({
+          ...i,
+          warehouse: "",
+          warehouseId: legacyId,
+        }));
         csvRows = items.length;
       } else {
         throw new Error(
@@ -268,6 +437,8 @@ export async function runSyncOnce(): Promise<boolean> {
         barcode: i.sku ?? String(i.chrtId),
         amount: i.amount,
         chrtId: i.chrtId,
+        warehouse: i.warehouse,
+        warehouseId: i.warehouseId,
         status: "ready" as const,
         reason: "файл недоступен/устарел → остаток 1",
       }));
@@ -298,6 +469,24 @@ export async function runSyncOnce(): Promise<boolean> {
     toSend = items.length;
     stockSum = items.reduce((sum, item) => sum + item.amount, 0);
     const validRows = mode === "normal" ? csvRows : items.length + unmappedBarcodes.length;
+    warehouseIds = [
+      ...new Set(items.map((i) => i.warehouseId).filter((id): id is number => id !== undefined)),
+    ];
+    warehouseId = warehouseIds[0] ?? null;
+
+    const failedSeed: FailedItem[] = [
+      ...unmappedBarcodes.map((barcode) => ({
+        barcode,
+        reason: "нет chrtId в карточках WB",
+      })),
+      ...invalidRows.map((row) => ({
+        barcode: row.raw.split(";")[0],
+        reason: row.reason,
+      })),
+      ...unknownWarehouses.map((name) => ({
+        reason: `неизвестный склад «${name}»`,
+      })),
+    ];
 
     patchRun({
       csvRows,
@@ -306,6 +495,7 @@ export async function runSyncOnce(): Promise<boolean> {
       invalidRows: invalidRows.length,
       unmappedBarcodes,
       warehouseId,
+      warehouseIds,
       stockItems,
       normalizeStep: {
         status: toSend > 0 ? "ok" : "error",
@@ -317,17 +507,8 @@ export async function runSyncOnce(): Promise<boolean> {
         stockSum,
         brokenSamples: invalidRows.slice(0, 30),
       },
-      failed: [
-        ...unmappedBarcodes.map((barcode) => ({
-          barcode,
-          reason: "нет chrtId в карточках WB",
-        })),
-        ...invalidRows.map((row) => ({
-          barcode: row.raw.split(";")[0],
-          reason: row.reason,
-        })),
-      ],
-      message: `2/3 Нормализация: к отправке ${toSend}, битых ${invalidRows.length}, без chrtId ${unmappedBarcodes.length}`,
+      failed: failedSeed,
+      message: `2/3 Нормализация: к отправке ${toSend} на ${warehouseIds.length} склад(ов), битых ${invalidRows.length}, без chrtId ${unmappedBarcodes.length}`,
     });
 
     if (items.length === 0) {
@@ -336,7 +517,7 @@ export async function runSyncOnce(): Promise<boolean> {
 
     patchRun({
       phase: "send",
-      message: `3/3 Отправка в WB (${items.length} позиций)…`,
+      message: `3/3 Отправка в WB (${items.length} позиций, ${warehouseIds.length} склад(ов))…`,
       sendStep: {
         status: "running",
         at: nowIso(),
@@ -347,63 +528,46 @@ export async function runSyncOnce(): Promise<boolean> {
       },
     });
 
-    let lastFailed: FailedItem[] = [];
-    let success = false;
+    const groups = groupItemsByWarehouse(items);
+    warehouseResults = [];
 
-    while (retries <= config.maxRetries) {
-      if (retries > 0) {
-        const backoff = Math.min(2000 * 2 ** (retries - 1), 60_000);
-        patchRun({
+    // Сначала «Основной», потом «Химки» — события Химки после того как marking уже в процессе
+    const orderedIds = [...groups.keys()].sort((a, b) => {
+      const la = groups.get(a)!.label.toLowerCase();
+      const lb = groups.get(b)!.label.toLowerCase();
+      const score = (label: string) => (label.includes("химк") ? 1 : 0);
+      return score(la) - score(lb);
+    });
+
+    for (const id of orderedIds) {
+      const group = groups.get(id)!;
+      patchRun({
+        message: `3/3 Отправка склада «${group.label}» (${group.items.length})…`,
+        sendStep: {
+          status: "running",
+          at: nowIso(),
+          warehouseId: id,
+          updated: updatedCount,
           retries,
-          sendStep: {
-            status: "running",
-            at: nowIso(),
-            warehouseId,
-            updated: 0,
-            retries,
-            error: `Повтор #${retries}`,
-          },
-          message: `3/3 Повтор отправки #${retries}…`,
-        });
-        info(`Full-file retry #${retries}, backoff ${backoff}ms`);
-        await sleep(backoff);
-      }
-
-      info("Sending stocks", {
-        items: items.length,
-        batches: Math.ceil(items.length / config.batchSize),
-        concurrency: config.concurrency,
-        batchSize: config.batchSize,
+          error: null,
+        },
       });
-
-      const result = await sendAllBatches(warehouseId, items);
+      const result = await sendWarehouseWithRetry(group.label, id, group.items);
+      warehouseResults.push(result);
+      retries = Math.max(retries, result.retries);
       if (result.ok) {
-        success = true;
-        updatedCount = items.length;
-        lastFailed = [];
-        break;
+        updatedCount += result.updated;
       }
-
-      lastFailed = result.failed;
-      retries += 1;
-      if (result.rateLimited) {
-        info("Rate limited by WB, extended backoff before next full retry");
-        await sleep(30_000);
-      }
-      if (retries > config.maxRetries) break;
     }
 
-    const failed: FailedItem[] = [
-      ...lastFailed,
-      ...unmappedBarcodes.map((barcode) => ({
-        barcode,
-        reason: "нет chrtId в карточках WB",
-      })),
-      ...invalidRows.map((row) => ({
-        barcode: row.raw.split(";")[0],
-        reason: row.reason,
-      })),
-    ];
+    const success = warehouseResults.every((r) => r.ok);
+    const lastFailed: FailedItem[] = warehouseResults
+      .filter((r) => !r.ok)
+      .map((r) => ({
+        reason: `склад «${r.warehouse}» (#${r.warehouseId}): ${r.error}`,
+      }));
+
+    const failed: FailedItem[] = [...lastFailed, ...failedSeed];
 
     if (success) {
       stockItems = stockItems.map((s) =>
@@ -412,15 +576,25 @@ export async function runSyncOnce(): Promise<boolean> {
           : s,
       );
     } else {
-      stockItems = stockItems.map((s) =>
-        s.status === "ready" || s.status === "rounded"
-          ? {
-              ...s,
-              status: "failed" as const,
-              reason: lastFailed[0]?.reason ?? "ошибка отправки в WB",
-            }
-          : s,
+      const failedWh = new Set(
+        warehouseResults.filter((r) => !r.ok).map((r) => r.warehouseId),
       );
+      stockItems = stockItems.map((s) => {
+        if (s.status !== "ready" && s.status !== "rounded") return s;
+        if (s.warehouseId !== undefined && failedWh.has(s.warehouseId)) {
+          return {
+            ...s,
+            status: "failed" as const,
+            reason:
+              warehouseResults.find((r) => r.warehouseId === s.warehouseId)?.error ??
+              "ошибка отправки в WB",
+          };
+        }
+        if (s.warehouseId !== undefined && !failedWh.has(s.warehouseId)) {
+          return { ...s, status: "sent" as const };
+        }
+        return s;
+      });
     }
 
     finishRun({
@@ -429,17 +603,19 @@ export async function runSyncOnce(): Promise<boolean> {
       csvRows,
       toSend,
       stockSum,
-      updatedCount: success ? updatedCount : 0,
+      updatedCount: success ? updatedCount : warehouseResults.reduce((s, r) => s + r.updated, 0),
       failed,
       invalidRows: invalidRows.length,
       unmappedBarcodes,
       retries,
       warehouseId,
+      warehouseIds,
+      warehouseResults,
       stockItems,
       phase: success ? "done" : "error",
       message: success
-        ? `Готово: CSV прочитан, нормализован, в WB ушло ${updatedCount}`
-        : `Отправка в WB не удалась после ${retries} повтор(ов)`,
+        ? `Готово: CSV прочитан, нормализован, в WB ушло ${updatedCount} на ${warehouseIds.length} склад(ов)`
+        : `Отправка в WB не удалась (складов с ошибкой: ${lastFailed.length})`,
       durationMs: Date.now() - started,
       logPath: currentLogPath(),
       sendStep: {
@@ -453,9 +629,9 @@ export async function runSyncOnce(): Promise<boolean> {
     });
 
     if (success) {
-      info("Sync finished OK", { updatedCount, retries, mode, stockSum });
+      info("Sync finished OK", { updatedCount, retries, mode, stockSum, warehouseIds });
     } else {
-      logError("Sync finished with errors", { retries, failed: lastFailed });
+      logError("Sync finished with errors", { retries, warehouseResults });
     }
 
     return success;
@@ -475,6 +651,9 @@ export async function runSyncOnce(): Promise<boolean> {
       unmappedBarcodes,
       retries,
       warehouseId,
+      warehouseIds,
+      warehouseResults,
+      stockItems,
       phase: "error",
       message: `Ошибка: ${message}`,
       durationMs: Date.now() - started,

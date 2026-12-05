@@ -2,13 +2,16 @@ import type {
   CsvStep,
   FailedItem,
   FileMode,
+  MarkingSnapshot,
   NormalizeStep,
   RunSnapshot,
   SendStep,
   StockListItem,
+  StockRow,
+  WarehouseSendResult,
 } from "../domain/types.js";
 
-export type { FailedItem, FileMode, RunSnapshot, StockListItem };
+export type { FailedItem, FileMode, RunSnapshot, StockListItem, MarkingSnapshot };
 
 function emptyCsvStep(): CsvStep {
   return {
@@ -60,6 +63,8 @@ const initial: RunSnapshot = {
   unmappedBarcodes: [],
   retries: 0,
   warehouseId: null,
+  warehouseIds: [],
+  warehouseResults: [],
   phase: "idle",
   message: "Сервис ещё не выполнял проход",
   durationMs: null,
@@ -68,12 +73,15 @@ const initial: RunSnapshot = {
   normalizeStep: emptyNormalizeStep(),
   sendStep: emptySendStep(),
   stockItems: [],
+  marking: null,
   nextRunAt: null,
 };
 
 let current: RunSnapshot = structuredClone(initial);
-let lastKnownBarcodes: string[] = [];
+/** barcode+warehouse из последнего успешного CSV. */
+let lastKnownRows: StockRow[] = [];
 let running = false;
+let lastMarking: MarkingSnapshot | null = null;
 const HISTORY_LIMIT = 12;
 const history: RunSnapshot[] = [];
 
@@ -82,7 +90,11 @@ function cloneSnapshot(s: RunSnapshot): RunSnapshot {
 }
 
 export function getState(): RunSnapshot {
-  return cloneSnapshot(current);
+  const snap = cloneSnapshot(current);
+  if (!snap.marking && lastMarking) {
+    snap.marking = structuredClone(lastMarking);
+  }
+  return snap;
 }
 
 export function getHistory(): RunSnapshot[] {
@@ -102,8 +114,8 @@ export function beginRun(): void {
     phase: "starting",
     message: "Проход выполняется…",
     nextRunAt,
-    // не мигаем пустой вкладкой «Остатки» во время нового прохода
     stockItems: prevItems,
+    marking: lastMarking ? structuredClone(lastMarking) : null,
   };
   running = true;
 }
@@ -117,6 +129,10 @@ export function patchRun(patch: Partial<RunSnapshot>): void {
       ? [...patch.unmappedBarcodes]
       : current.unmappedBarcodes,
     stockItems: patch.stockItems ? [...patch.stockItems] : current.stockItems,
+    warehouseIds: patch.warehouseIds ? [...patch.warehouseIds] : current.warehouseIds,
+    warehouseResults: patch.warehouseResults
+      ? [...patch.warehouseResults]
+      : current.warehouseResults,
     csvStep: patch.csvStep ? { ...current.csvStep, ...patch.csvStep } : current.csvStep,
     normalizeStep: patch.normalizeStep
       ? {
@@ -128,6 +144,7 @@ export function patchRun(patch: Partial<RunSnapshot>): void {
         }
       : current.normalizeStep,
     sendStep: patch.sendStep ? { ...current.sendStep, ...patch.sendStep } : current.sendStep,
+    marking: patch.marking !== undefined ? patch.marking : current.marking,
   };
 }
 
@@ -145,12 +162,50 @@ export function setNextRunAt(iso: string | null): void {
   current.nextRunAt = iso;
 }
 
-export function setLastKnownBarcodes(barcodes: string[]): void {
-  if (barcodes.length > 0) {
-    lastKnownBarcodes = [...barcodes];
+export function setLastKnownRows(rows: StockRow[]): void {
+  if (rows.length > 0) {
+    lastKnownRows = rows.map((r) => ({ ...r }));
   }
 }
 
-export function getLastKnownBarcodes(): string[] {
-  return [...lastKnownBarcodes];
+/** @deprecated используйте setLastKnownRows; оставлено для тестов/совместимости. */
+export function setLastKnownBarcodes(barcodes: string[]): void {
+  if (barcodes.length > 0) {
+    lastKnownRows = barcodes.map((barcode) => ({ barcode, amount: 1, warehouse: "" }));
+  }
 }
+
+export function getLastKnownRows(): StockRow[] {
+  return lastKnownRows.map((r) => ({ ...r }));
+}
+
+export function getLastKnownBarcodes(): string[] {
+  return [...new Set(lastKnownRows.map((r) => r.barcode))];
+}
+
+export function setMarkingSnapshot(snap: MarkingSnapshot): void {
+  lastMarking = structuredClone(snap);
+  current = { ...current, marking: structuredClone(snap) };
+}
+
+export function getMarkingSnapshot(): MarkingSnapshot | null {
+  return lastMarking ? structuredClone(lastMarking) : null;
+}
+
+export function emptyMarkingSnapshot(): MarkingSnapshot {
+  return {
+    startedAt: null,
+    finishedAt: null,
+    success: null,
+    message: "Маркировка ещё не выполнялась",
+    ordersSeen: 0,
+    ordersTarget: 0,
+    attached: 0,
+    supplies: [],
+    codesLeft: 0,
+    results: [],
+    error: null,
+  };
+}
+
+export type { WarehouseSendResult };
